@@ -1,6 +1,11 @@
 import mongoose from 'mongoose';
 import User from './models/User.js';
 import dotenv from 'dotenv';
+import dns from 'dns';
+
+// Set DNS to use Google's public DNS to bypass ISP DNS issues
+dns.setDefaultResultOrder('ipv4first');
+dns.setServers(['8.8.8.8', '8.8.4.4']);
 
 dotenv.config();
 

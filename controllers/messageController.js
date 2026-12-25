@@ -1,16 +1,28 @@
 import Message from '../models/Message.js';
 import Conversation from '../models/Conversation.js';
-
-const sanitizeText = (text) => {
-  if (typeof text !== 'string') return '';
-  return text.replace(/[<>]/g, (c) => (c === '<' ? '&lt;' : '&gt;'));
-};
+import { sanitizeString, isValidObjectId } from '../middleware/sanitize.js';
 
 // Get messages for a conversation with pagination
 export const getMessages = async (req, res) => {
   try {
     const { conversationId } = req.params;
     const { limit = 50, beforeDate, skip = 0 } = req.query;
+
+    if (!isValidObjectId(conversationId)) {
+      return res.status(400).json({ message: 'Invalid conversation ID' });
+    }
+
+    // Verify the requesting user is a participant of this conversation
+    const conversation = await Conversation.findById(conversationId).select('participants');
+    if (!conversation) {
+      return res.status(404).json({ message: 'Conversation not found' });
+    }
+    const isParticipant = conversation.participants.some(
+      p => p.toString() === req.user._id.toString()
+    );
+    if (!isParticipant) {
+      return res.status(403).json({ message: 'You are not a participant of this conversation' });
+    }
     
     // Build query - uses compound index (conversation, isDeleted, createdAt)
     const query = { 
@@ -77,9 +89,12 @@ export const getMessages = async (req, res) => {
 export const markDelivered = async (req, res) => {
   try {
     const { messageId } = req.params;
+    if (!isValidObjectId(messageId)) return res.status(400).json({ message: 'Invalid message ID' });
     const msg = await Message.findById(messageId);
     if (!msg) return res.status(404).json({ message: 'Message not found' });
     if (msg.sender.toString() === req.user._id.toString()) return res.status(400).json({ message: 'Cannot deliver own message' });
+    const allowed = await Conversation.exists({ _id: msg.conversation, participants: req.user._id });
+    if (!allowed) return res.status(403).json({ message: 'Not authorized for this conversation' });
     msg.setDeliveredFor(req.user._id);
     await msg.save();
     const deliveredAt = msg.delivery.find(d => d.user.toString() === req.user._id.toString())?.deliveredAt;
@@ -98,9 +113,12 @@ export const markDelivered = async (req, res) => {
 export const markSeen = async (req, res) => {
   try {
     const { messageId } = req.params;
+    if (!isValidObjectId(messageId)) return res.status(400).json({ message: 'Invalid message ID' });
     const msg = await Message.findById(messageId);
     if (!msg) return res.status(404).json({ message: 'Message not found' });
     if (msg.sender.toString() === req.user._id.toString()) return res.status(400).json({ message: 'Cannot see own message' });
+    const allowed = await Conversation.exists({ _id: msg.conversation, participants: req.user._id });
+    if (!allowed) return res.status(403).json({ message: 'Not authorized for this conversation' });
     msg.setSeenFor(req.user._id);
     await msg.save();
     const seenAt = msg.delivery.find(d => d.user.toString() === req.user._id.toString())?.seenAt;
@@ -122,27 +140,45 @@ export const sendMessage = async (req, res) => {
   try {
     const { conversationId, content } = req.body;
 
+    if (!isValidObjectId(conversationId)) {
+      return res.status(400).json({ message: 'Invalid conversation ID' });
+    }
+
     if (!content || !content.trim()) {
       return res.status(400).json({ message: 'Message content is required' });
     }
 
-    // Check blocking status
-    const conv = await Conversation.findById(conversationId).populate('participants', 'blockedUsers');
+    // Check blocking and friendship status
+    const conv = await Conversation.findById(conversationId).populate('participants', 'blockedUsers friends');
     if (!conv) return res.status(404).json({ message: 'Conversation not found' });
 
     const senderId = req.user._id.toString();
-    const other = conv.participants.find(p => p._id.toString() !== senderId);
-    const otherId = other?._id?.toString();
-
-    const otherBlockedSender = other?.blockedUsers?.some(id => id.toString() === senderId);
-    const senderBlockedOther = conv.participants.find(p => p._id.toString() === senderId)?.blockedUsers?.some(id => id.toString() === otherId);
-
-    if (otherBlockedSender) {
-      return res.status(403).json({ message: 'You cannot message this user' });
+    const senderParticipant = conv.participants.find(p => p._id.toString() === senderId);
+    if (!senderParticipant) {
+      return res.status(403).json({ message: 'You are not a participant of this conversation' });
     }
-    
-    if (senderBlockedOther) {
-      return res.status(403).json({ message: 'You have blocked this user. Unblock them to send messages.' });
+
+    if (!conv.isGroup) {
+      const other = conv.participants.find(p => p._id.toString() !== senderId);
+      const otherId = other?._id?.toString();
+
+      const otherBlockedSender = other?.blockedUsers?.some(id => id.toString() === senderId);
+      const senderBlockedOther = senderParticipant.blockedUsers?.some(id => id.toString() === otherId);
+
+      if (otherBlockedSender) {
+        return res.status(403).json({ message: 'You cannot message this user' });
+      }
+      
+      if (senderBlockedOther) {
+        return res.status(403).json({ message: 'You have blocked this user. Unblock them to send messages.' });
+      }
+
+      const areFriends =
+        senderParticipant?.friends?.some(id => id.toString() === otherId) &&
+        other?.friends?.some(id => id.toString() === senderId);
+      if (!areFriends) {
+        return res.status(403).json({ message: 'You must be friends to message this user' });
+      }
     }
 
     const message = await Message.create({
@@ -174,6 +210,10 @@ export const editMessage = async (req, res) => {
     const { messageId } = req.params;
     const { content, version } = req.body; // Accept version for conflict detection
 
+    if (!isValidObjectId(messageId)) {
+      return res.status(400).json({ message: 'Invalid message ID' });
+    }
+
     if (!content || !content.trim()) {
       return res.status(400).json({ message: 'Message content is required' });
     }
@@ -200,7 +240,8 @@ export const editMessage = async (req, res) => {
     }
 
     // Conflict detection: if version provided and doesn't match, there's a conflict
-    if (version !== undefined && message.version !== version) {
+    // (coerce to Number because the client may send it as a string)
+    if (version !== undefined && version !== null && Number(message.version) !== Number(version)) {
       return res.status(409).json({ 
         message: 'Message was edited by another user. Please refresh and try again.',
         currentVersion: message.version,
@@ -208,7 +249,7 @@ export const editMessage = async (req, res) => {
       });
     }
 
-    const sanitized = sanitizeText(content.trim());
+    const sanitized = sanitizeString(content);
 
     // Store original content if this is the first edit
     if (!message.originalContent && message.content) {
@@ -247,6 +288,10 @@ export const deleteMessage = async (req, res) => {
   try {
     const { messageId } = req.params;
     const userId = req.user._id;
+
+    if (!isValidObjectId(messageId)) {
+      return res.status(400).json({ message: 'Invalid message ID' });
+    }
 
     console.log('🗑️ Delete message request:', { messageId, userId });
 
@@ -329,29 +374,10 @@ export const deleteMessage = async (req, res) => {
   }
 };
 
-// Upload file message (this is now handled in upload.js routes)
-export const uploadFileMessage = async (req, res) => {
-  try {
-    const { conversationId } = req.body;
-    
-    if (!req.file) {
-      return res.status(400).json({ message: 'No file provided' });
-    }
-
-    // This function is now redundant since we handle it in upload.js
-    // Keeping it for backward compatibility
-    res.status(400).json({ message: 'Use /api/upload/messages endpoint for file uploads' });
-  } catch (error) {
-    console.error('Error uploading file message:', error);
-    res.status(500).json({ error: error.message });
-  }
-};
-
 // Export all functions
 export default {
   getMessages,
   sendMessage,
   editMessage,
-  deleteMessage,
-  uploadFileMessage
+  deleteMessage
 };

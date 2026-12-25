@@ -1,17 +1,28 @@
 import Conversation from '../models/Conversation.js';
 import User from '../models/User.js';
 import Message from '../models/Message.js';
+import { isValidObjectId } from '../middleware/sanitize.js';
 
 export const getOrCreateConversation = async (req, res) => {
   try {
     const { targetUserId } = req.body;
     const currentUserId = req.user.id;
 
+    if (!isValidObjectId(targetUserId)) {
+      return res.status(400).json({ message: 'Invalid targetUserId' });
+    }
+    if (targetUserId === currentUserId) {
+      return res.status(400).json({ message: 'Cannot create a conversation with yourself' });
+    }
+
     console.log('🔍 Finding conversation between:', currentUserId, 'and', targetUserId);
 
     // Check block relationship before creating new conversation
     const currentUser = await User.findById(currentUserId).select('blockedUsers');
     const targetUser = await User.findById(targetUserId).select('blockedUsers');
+    if (!targetUser) {
+      return res.status(404).json({ message: 'User not found' });
+    }
     
     const iBlockedThem = currentUser?.blockedUsers?.some(id => id.toString() === targetUserId);
     const theyBlockedMe = targetUser?.blockedUsers?.some(id => id.toString() === currentUserId);
@@ -139,6 +150,10 @@ export const archiveConversation = async (req, res) => {
     const userId = req.user.id;
     const { id } = req.params;
 
+    if (!isValidObjectId(id)) {
+      return res.status(400).json({ message: 'Invalid conversation ID' });
+    }
+
     const conv = await Conversation.findById(id);
     if (!conv) return res.status(404).json({ message: 'Conversation not found' });
 
@@ -171,6 +186,10 @@ export const unarchiveConversation = async (req, res) => {
   try {
     const userId = req.user.id;
     const { id } = req.params;
+
+    if (!isValidObjectId(id)) {
+      return res.status(400).json({ message: 'Invalid conversation ID' });
+    }
 
     const conv = await Conversation.findById(id);
     if (!conv) return res.status(404).json({ message: 'Conversation not found' });
@@ -260,6 +279,10 @@ export const deleteConversation = async (req, res) => {
   try {
     const userId = req.user.id;
     const { id } = req.params;
+
+    if (!isValidObjectId(id)) {
+      return res.status(400).json({ message: 'Invalid conversation ID' });
+    }
 
     const conv = await Conversation.findById(id);
     if (!conv) return res.status(404).json({ message: 'Conversation not found' });

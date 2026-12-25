@@ -1,13 +1,20 @@
+import 'dotenv/config';
 import express from 'express';
 import mongoose from 'mongoose';
 import cors from 'cors';
-import dotenv from 'dotenv';
 import { createServer } from 'http';
 import { Server } from 'socket.io';
 import jwt from 'jsonwebtoken';
 import path from 'path';
 import fs from 'fs';
 import compression from 'compression';
+import dns from 'dns';
+import { info, warn, error, debug } from './utils/logger.js';
+
+// Set DNS resolution order to IPv4 first to help with MongoDB Atlas SRV connections
+dns.setDefaultResultOrder('ipv4first');
+// Use Google DNS to bypass ISP DNS issues
+dns.setServers(['8.8.8.8', '8.8.4.4']);
 
 // Ensure upload directories exist (needed on Railway and other cloud platforms)
 const uploadDirs = [
@@ -20,12 +27,12 @@ uploadDirs.forEach(dir => {
   const fullPath = path.join(process.cwd(), dir);
   if (!fs.existsSync(fullPath)) {
     fs.mkdirSync(fullPath, { recursive: true });
-    console.log(`📁 Created directory: ${fullPath}`);
+    info(`📁 Created directory: ${fullPath}`);
   }
 });
 import { apiLimiter, authLimiter, uploadLimiter, messageLimiter } from './middleware/rateLimiter.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
-import { sanitizeBody, sanitizeString } from './middleware/sanitize.js';
+import { sanitizeBody, sanitizeString, isValidObjectId } from './middleware/sanitize.js';
 
 // Helper function for text sanitization (matching messageController)
 const sanitizeText = (text) => {
@@ -49,14 +56,18 @@ import User from './models/User.js';
 import Message from './models/Message.js';
 import Conversation from './models/Conversation.js';
 
-dotenv.config();
-
 const app = express();
 const server = createServer(app);
 
 // Core Middleware
-const allowedOrigins = [
-  process.env.ORIGIN,                    // main web app (e.g. http://localhost:5173)
+// ORIGIN supports a comma-separated list of allowed origins
+const envOrigins = (process.env.ORIGIN || '')
+  .split(',')
+  .map(o => o.trim())
+  .filter(Boolean);
+
+const allowedOrigins = [...new Set([
+  ...envOrigins,
   'http://localhost',
   'http://localhost:5000',
   'http://localhost:5173',
@@ -68,7 +79,7 @@ const allowedOrigins = [
   'exp://192.168.1.16:8081',           // Expo on local network
   'https://chat-app-adham-mostafa-emara-adham-mostafa-emaras-projects.vercel.app', // Vercel (legacy)
   'https://cheery-hummingbird-f04440.netlify.app' // Netlify production frontend
-].filter(Boolean);
+])];
 
 // Compression middleware (gzip/brotli) - should be early in the middleware stack
 app.use(compression({
@@ -90,8 +101,10 @@ app.use(cors({
     if (allowedOrigins.includes(origin)) {
       return callback(null, true);
     }
-    console.warn('❌ CORS blocked origin:', origin);
-    return callback(new Error('Not allowed by CORS'));
+    warn('❌ CORS blocked origin:', { origin });
+    const corsError = new Error('Not allowed by CORS');
+    corsError.status = 403;
+    return callback(corsError);
   },
   credentials: true
 }));
@@ -173,13 +186,26 @@ const io = new Server(server, {
 // Make io accessible to routes for delete functionality
 app.set('io', io);
 
+// Helper: returns the conversation if the user is a participant, otherwise null.
+// Optionally populates participants' blockedUsers for block checks.
+const getConversationForUser = async (conversationId, userId, withBlocked = false) => {
+  if (!conversationId || !isValidObjectId(String(conversationId))) return null;
+  const query = Conversation.findById(conversationId);
+  if (withBlocked) query.populate('participants', 'blockedUsers friends');
+  const conv = await query;
+  if (!conv) return null;
+  const uid = userId.toString();
+  const isMember = conv.participants.some(p => ((p._id || p).toString() === uid));
+  return isMember ? conv : null;
+};
+
 // Socket.io Authentication Middleware
 io.use(async (socket, next) => {
   try {
     const token = socket.handshake.auth.token;
 
     if (!token) {
-      console.log('❌ No token provided');
+      debug('❌ No token provided');
       return next(new Error('Authentication error: No token provided'));
     }
 
@@ -187,7 +213,7 @@ io.use(async (socket, next) => {
     const user = await User.findById(decoded.id);
 
     if (!user) {
-      console.log('❌ User not found');
+      debug('❌ User not found');
       return next(new Error('Authentication error: User not found'));
     }
 
@@ -195,46 +221,55 @@ io.use(async (socket, next) => {
     socket.userId = user._id.toString();
     socket.username = user.username;
 
-    console.log('✅ Socket authenticated for user:', user.username);
+    info('✅ Socket authenticated for user:', user.username);
     next();
-  } catch (error) {
-    console.error('❌ Socket authentication error:', error.message);
+  } catch (err) {
+    error('❌ Socket authentication error:', err.message);
     next(new Error('Authentication error'));
   }
 });
 
 // Socket.io connection handling
-io.on('connection', async (socket) => {
-  console.log('✅ User connected:', socket.username, '(Socket:', socket.id + ')');
+io.on('connection', (socket) => {
+  info('✅ User connected:', socket.username, '(Socket:', socket.id + ')');
 
-  try {
-    // حدث حالة اليوزر لـ online
-    await User.findByIdAndUpdate(socket.userId, {
-      isOnline: true,
-      lastSeen: new Date()
-    });
+  // Join the user's personal room synchronously so personal updates can be routed immediately.
+  // NOTE: All event listeners below are registered synchronously (no await before them),
+  // otherwise events emitted by the client right after connecting would be lost while
+  // the DB presence update is still in flight.
+  socket.join(`user_${socket.userId}`);
 
-    // انضم لغرفة اليوزر علشان نرسل له تحديثات
-    socket.join(`user_${socket.userId}`);
-
-    // أعلن لكل اليوزرز إن اليوزر ده اتصّل
-    socket.broadcast.emit('user_status_changed', {
-      userId: socket.userId,
-      username: socket.username,
-      isOnline: true,
-      lastSeen: new Date()
-    });
-
-    // Join conversation room
-    socket.on('join_conversation', (conversationId) => {
-      socket.join(conversationId);
-      console.log(`User ${socket.username} joined conversation ${conversationId}`);
+  // Join conversation room (only if the user is a participant)
+    socket.on('join_conversation', async (conversationId) => {
+      try {
+        const conv = await getConversationForUser(conversationId, socket.userId);
+        if (!conv) {
+          socket.emit('socket_error', {
+            event: 'join_conversation',
+            error: 'Not authorized to join this conversation'
+          });
+          return;
+        }
+        socket.join(conversationId);
+        info(`User ${socket.username} joined conversation ${conversationId}`);
+      } catch (err) {
+        error('❌ Socket join_conversation error:', err.message);
+      }
     });
 
     // Handle sending messages
-socket.on('edit_message', async (data) => {
+socket.on('edit_message', async (data = {}) => {
   try {
-    const { messageId, conversationId, content, version, requestId } = data;
+    const { messageId, content, version, requestId } = data;
+
+    if (!isValidObjectId(String(messageId || ''))) {
+      socket.emit('edit_message_error', {
+        error: 'Invalid message',
+        messageId,
+        requestId
+      });
+      return;
+    }
 
     if (!content || !content.trim()) {
       socket.emit('edit_message_error', { 
@@ -285,8 +320,8 @@ socket.on('edit_message', async (data) => {
       return;
     }
 
-    // Conflict detection
-    if (version !== undefined && message.version !== version) {
+    // Conflict detection (coerce to Number: client may send version as string)
+    if (version !== undefined && version !== null && Number(message.version) !== Number(version)) {
       socket.emit('edit_message_conflict', {
         messageId,
         requestId,
@@ -318,27 +353,75 @@ socket.on('edit_message', async (data) => {
       }
     });
 
-    // Broadcast to all other users in conversation
-    socket.to(conversationId).emit('message_edited', {
+    // Broadcast to all other users in the conversation (derived from the stored message)
+    socket.to(message.conversation.toString()).emit('message_edited', {
       ...message.toObject(),
       version: message.version
     });
-  } catch (error) {
-    console.error('❌ Socket edit message error:', error);
+  } catch (err) {
+    error('❌ Socket edit message error:', err);
     socket.emit('edit_message_error', { 
       error: 'Failed to edit message',
-      messageId: data.messageId,
-      requestId: data.requestId
+      messageId: data?.messageId,
+      requestId: data?.requestId
     });
   }
 });
 
-socket.on('send_message', async (data) => {
+socket.on('send_message', async (data = {}, ack) => {
+  const respondError = (error) => {
+    socket.emit('message_error', { error });
+    if (typeof ack === 'function') ack({ error });
+  };
   try {
-    const { conversationId, content, attachment, replyTo } = data;
+    const { conversationId, content, replyTo } = data;
+    const rawAttachment = data.attachment;
+    const hasContent = typeof content === 'string' && content.trim().length > 0;
+    const attachment = (rawAttachment && typeof rawAttachment === 'object' && typeof rawAttachment.fileUrl === 'string')
+      ? {
+          fileType: ['image', 'audio', 'video', 'file'].includes(rawAttachment.fileType) ? rawAttachment.fileType : 'file',
+          fileName: typeof rawAttachment.fileName === 'string' ? rawAttachment.fileName.slice(0, 255) : 'file',
+          fileUrl: rawAttachment.fileUrl,
+          fileSize: Number.isFinite(Number(rawAttachment.fileSize)) ? Number(rawAttachment.fileSize) : 0,
+          mimeType: typeof rawAttachment.mimeType === 'string' ? rawAttachment.mimeType : 'application/octet-stream'
+        }
+      : null;
 
-    if (process.env.NODE_ENV === 'development') {
-      console.log('📤 Socket message from:', socket.username, 'Content:', content, 'Attachment:', attachment, 'ReplyTo:', replyTo);
+    debug('📤 Socket message from:', socket.username, { content, hasAttachment: !!attachment, replyTo });
+
+    if (!hasContent && !attachment) {
+      respondError('Message content or attachment is required');
+      return;
+    }
+
+    // Verify the sender is a participant and enforce block rules (direct chats)
+    const conv = await getConversationForUser(conversationId, socket.userId, true);
+    if (!conv) {
+      respondError('Not authorized to send messages in this conversation');
+      return;
+    }
+
+    if (!conv.isGroup) {
+      const senderId = socket.userId.toString();
+      const senderParticipant = conv.participants.find(p => p._id.toString() === senderId);
+      const other = conv.participants.find(p => p._id.toString() !== senderId);
+      const otherBlockedSender = other?.blockedUsers?.some(id => id.toString() === senderId);
+      const senderBlockedOther = senderParticipant?.blockedUsers?.some(id => id.toString() === other?._id?.toString());
+      if (otherBlockedSender) {
+        respondError("You can't message this user");
+        return;
+      }
+      if (senderBlockedOther) {
+        respondError('You have blocked this user. Unblock them to send messages.');
+        return;
+      }
+      const areFriends =
+        senderParticipant?.friends?.some(id => id.toString() === other?._id?.toString()) &&
+        other?.friends?.some(id => id.toString() === senderId);
+      if (!areFriends) {
+        respondError('You must be friends to message this user');
+        return;
+      }
     }
 
     // Create message data
@@ -348,8 +431,8 @@ socket.on('send_message', async (data) => {
     };
 
     // Only add content if it's a text message (not a file message)
-    if (content && content.trim() && !attachment) {
-      messageData.content = content;
+    if (hasContent && !attachment) {
+      messageData.content = sanitizeText(content.trim());
     }
 
     // Add attachment if present
@@ -357,9 +440,12 @@ socket.on('send_message', async (data) => {
       messageData.attachment = attachment;
     }
 
-    // Add replyTo if present
-    if (replyTo) {
-      messageData.replyTo = replyTo;
+    // Add replyTo only if it references a message in the same conversation
+    if (replyTo && isValidObjectId(String(replyTo))) {
+      const replyInConversation = await Message.exists({ _id: replyTo, conversation: conversationId });
+      if (replyInConversation) {
+        messageData.replyTo = replyTo;
+      }
     }
 
     const message = await Message.create(messageData);
@@ -380,7 +466,7 @@ socket.on('send_message', async (data) => {
           updatedAt: new Date()
         },
         { new: true }
-      ).populate('participants', 'username profilePic isOnline')
+      ).populate('participants', 'username profilePic isOnline displayName avatarDecoration')
        .populate('lastMessage'),
       // Pre-populate message for faster response
       Promise.resolve()
@@ -388,6 +474,11 @@ socket.on('send_message', async (data) => {
 
     // Convert to plain object to ensure all populated fields are included
     const messageObj = message.toObject ? message.toObject() : (message.toJSON ? message.toJSON() : message);
+
+    // Acknowledge to sender if a callback was provided
+    if (typeof ack === 'function') {
+      ack({ message: messageObj, messageId: messageObj._id });
+    }
     
     // Broadcast to all in conversation - optimized single emit
     io.to(conversationId).emit('new_message', messageObj);
@@ -399,15 +490,18 @@ socket.on('send_message', async (data) => {
 
     // Only send updates for 1-on-1 conversations (groups handle updates differently)
     if (!updatedConversation.isGroup && participantIds.length > 0) {
+      const senderParticipant = updatedConversation.participants.find(
+        p => p._id.toString() === socket.userId
+      );
       const otherParticipant = updatedConversation.participants.find(
         p => p._id.toString() !== socket.userId
       );
 
-      if (otherParticipant) {
+      if (otherParticipant && senderParticipant) {
         const conversationUpdate = {
           _id: updatedConversation._id,
-          otherUser: otherParticipant,
-          lastMessage: message,
+          otherUser: senderParticipant,
+          lastMessage: messageObj,
           updatedAt: updatedConversation.updatedAt
         };
 
@@ -415,20 +509,27 @@ socket.on('send_message', async (data) => {
       }
     }
 
-  } catch (error) {
-    if (process.env.NODE_ENV === 'development') {
-      console.error('❌ Socket message error:', error);
-    }
-    socket.emit('message_error', { error: 'Failed to send message' });
+  } catch (err) {
+    error('❌ Socket message error:', err);
+    respondError('Failed to send message');
   }
 });
 
 // Handle delete message
-socket.on('delete_message', async (data) => {
+socket.on('delete_message', async (data = {}) => {
   try {
-    const { messageId, conversationId, requestId } = data;
-    
-    console.log('🗑️ Socket delete message request:', { messageId, conversationId, user: socket.username });
+    const { messageId, requestId } = data;
+    // Always derive the conversation from the stored message, never trust the client
+    info('🗑️ Socket delete message request:', { messageId, user: socket.username });
+
+    if (!isValidObjectId(String(messageId || ''))) {
+      socket.emit('delete_message_error', {
+        error: 'Invalid message',
+        messageId,
+        requestId
+      });
+      return;
+    }
 
     // Verify user can delete this message
     const message = await Message.findById(messageId)
@@ -476,6 +577,8 @@ socket.on('delete_message', async (data) => {
       return;
     }
 
+    const conversationId = message.conversation?._id?.toString() || message.conversation?.toString();
+
     // Soft delete the message
     message.isDeleted = true;
     message.deletedAt = new Date();
@@ -510,10 +613,10 @@ socket.on('delete_message', async (data) => {
       newLastMessage: newLastMessage
     });
 
-    console.log('✅ Message deleted via socket:', messageId);
+    info('✅ Message deleted via socket:', messageId);
 
-  } catch (error) {
-    console.error('❌ Socket delete message error:', error);
+  } catch (err) {
+    error('❌ Socket delete message error:', err);
     socket.emit('delete_message_error', { 
       error: 'Failed to delete message',
       messageId: data.messageId,
@@ -523,10 +626,12 @@ socket.on('delete_message', async (data) => {
 });
 
     // Message delivered ack from recipient
-    socket.on('message_delivered', async ({ conversationId, messageId }) => {
+    socket.on('message_delivered', async ({ conversationId, messageId } = {}) => {
       try {
+        const allowed = await getConversationForUser(conversationId, socket.userId);
+        if (!allowed) return;
         const msg = await Message.findById(messageId);
-        if (!msg) return;
+        if (!msg || msg.conversation.toString() !== conversationId) return;
         if (msg.sender.toString() === socket.userId.toString()) return; // ignore self
         msg.setDeliveredFor(socket.userId);
         await msg.save();
@@ -537,14 +642,21 @@ socket.on('delete_message', async (data) => {
           userId: socket.userId,
           deliveredAt
         });
-      } catch (e) {}
+      } catch (e) {
+        error('Socket message_delivered error:', e.message);
+      }
     });
 
     // Message seen ack from recipient (batch)
-    socket.on('message_seen', async ({ conversationId, messageIds }) => {
+    socket.on('message_seen', async ({ conversationId, messageIds } = {}) => {
       try {
         if (!Array.isArray(messageIds) || messageIds.length === 0) return;
-        const msgs = await Message.find({ _id: { $in: messageIds } });
+        const allowed = await getConversationForUser(conversationId, socket.userId);
+        if (!allowed) return;
+        const msgs = await Message.find({
+          _id: { $in: messageIds },
+          conversation: conversationId
+        });
         for (const msg of msgs) {
           if (msg.sender.toString() === socket.userId.toString()) continue; // ignore self
           msg.setSeenFor(socket.userId);
@@ -557,12 +669,17 @@ socket.on('delete_message', async (data) => {
             seenAt
           });
         }
-      } catch (_) {}
+      } catch (e) {
+        error('Socket message_seen error:', e.message);
+      }
     });
 
     // Handle typing indicators
+    // Only relay to a room the socket has actually joined (membership verified on join)
     socket.on('typing_start', (conversationId) => {
+      if (!conversationId || !socket.rooms.has(conversationId)) return;
       socket.to(conversationId).emit('user_typing', {
+        conversationId,
         userId: socket.userId,
         username: socket.username,
         isTyping: true
@@ -570,7 +687,9 @@ socket.on('delete_message', async (data) => {
     });
 
     socket.on('typing_stop', (conversationId) => {
+      if (!conversationId || !socket.rooms.has(conversationId)) return;
       socket.to(conversationId).emit('user_typing', {
+        conversationId,
         userId: socket.userId,
         username: socket.username,
         isTyping: false
@@ -579,9 +698,15 @@ socket.on('delete_message', async (data) => {
 
     // Handle disconnect
     socket.on('disconnect', async () => {
-      console.log('❌ User disconnected:', socket.username, '(Socket:', socket.id + ')');
+      info('❌ User disconnected:', socket.username, '(Socket:', socket.id + ')');
 
       try {
+        // If the user still has other tabs/devices connected, keep them online
+        const remaining = io.sockets.adapter.rooms.get(`user_${socket.userId}`);
+        if (remaining && remaining.size > 0) {
+          return;
+        }
+
         // حدث حالة اليوزر لـ offline
         await User.findByIdAndUpdate(socket.userId, {
           isOnline: false,
@@ -595,14 +720,28 @@ socket.on('delete_message', async (data) => {
           isOnline: false,
           lastSeen: new Date()
         });
-      } catch (error) {
-        console.error('❌ Error updating user status on disconnect:', error);
+      } catch (err) {
+        error('❌ Error updating user status on disconnect:', err);
       }
     });
 
-  } catch (error) {
-    console.error('❌ Error in socket connection:', error);
-  }
+  // Mark the user online and announce it (async, after listeners are registered)
+  (async () => {
+    try {
+      await User.findByIdAndUpdate(socket.userId, {
+        isOnline: true,
+        lastSeen: new Date()
+      });
+      socket.broadcast.emit('user_status_changed', {
+        userId: socket.userId,
+        username: socket.username,
+        isOnline: true,
+        lastSeen: new Date()
+      });
+    } catch (err) {
+      error('❌ Error updating user status on connect:', err);
+    }
+  })();
 });
 
 // Route أساسي للتحقق من السيرفر
@@ -664,53 +803,53 @@ const mongooseOptions = {
 
 // Handle MongoDB connection events
 mongoose.connection.on('connected', () => {
-  console.log('✅ MongoDB connected');
+  info('✅ MongoDB connected');
 });
 
 mongoose.connection.on('error', (err) => {
-  console.error('❌ MongoDB connection error:', err);
+  error('❌ MongoDB connection error:', err);
 });
 
 mongoose.connection.on('disconnected', () => {
-  console.log('⚠️ MongoDB disconnected. Attempting to reconnect...');
+  warn('⚠️ MongoDB disconnected. Attempting to reconnect...');
 });
 
 mongoose.connection.on('reconnected', () => {
-  console.log('✅ MongoDB reconnected');
+  info('✅ MongoDB reconnected');
 });
 
 // Handle process-level errors to prevent silent crashes
 process.on('unhandledRejection', (reason, promise) => {
-  console.error('❌ Unhandled Rejection at:', promise, 'reason:', reason);
+  error('❌ Unhandled Rejection at:', promise, 'reason:', reason);
 });
 
-process.on('uncaughtException', (error) => {
-  console.error('❌ Uncaught Exception:', error);
+process.on('uncaughtException', (err) => {
+  error('❌ Uncaught Exception:', err);
   // Give time to log before exit
   setTimeout(() => process.exit(1), 1000);
 });
 
 // Graceful shutdown
 const gracefulShutdown = async (signal) => {
-  console.log(`\n${signal} received. Shutting down gracefully...`);
+  info(`\n${signal} received. Shutting down gracefully...`);
   
   // Close socket.io connections
   io.close(() => {
-    console.log('✅ Socket.io connections closed');
+    info('✅ Socket.io connections closed');
   });
   
   // Close HTTP server
   server.close(() => {
-    console.log('✅ HTTP server closed');
+    info('✅ HTTP server closed');
   });
   
   // Close MongoDB connection
   try {
     await mongoose.connection.close();
-    console.log('✅ MongoDB connection closed');
+    info('✅ MongoDB connection closed');
     process.exit(0);
   } catch (err) {
-    console.error('❌ Error during shutdown:', err);
+    error('❌ Error during shutdown:', err);
     process.exit(1);
   }
 };
@@ -723,7 +862,7 @@ let keepAliveInterval;
 
 mongoose.connect(MONGO_URI, mongooseOptions)
   .then(() => {
-    console.log('✅ Connected to MongoDB');
+    info('✅ Connected to MongoDB');
     
     // Start keep-alive ping to MongoDB every 30 seconds
     keepAliveInterval = setInterval(async () => {
@@ -732,18 +871,18 @@ mongoose.connect(MONGO_URI, mongooseOptions)
           await mongoose.connection.db.admin().ping();
         }
       } catch (err) {
-        console.error('❌ MongoDB keep-alive ping failed:', err.message);
+        error('❌ MongoDB keep-alive ping failed:', err.message);
       }
     }, 30000);
     
     server.listen(PORT, HOST, () => {
-      console.log(`🚀 Server running on http://${HOST}:${PORT}`);
-      console.log(`🔌 Socket.io ready with authentication`);
-      console.log(`📁 Static files served from: ${path.join(process.cwd(), 'uploads')}`);
-      console.log(`📊 Health check: http://localhost:${PORT}/api/health`);
+      info(`🚀 Server running on http://${HOST}:${PORT}`);
+      info(`🔌 Socket.io ready with authentication`);
+      info(`📁 Static files served from: ${path.join(process.cwd(), 'uploads')}`);
+      info(`📊 Health check: http://localhost:${PORT}/api/health`);
     });
   })
   .catch(err => {
-    console.error('❌ MongoDB connection error:', err);
+    error('❌ MongoDB connection error:', err);
     process.exit(1);
   });

@@ -153,6 +153,15 @@ export const rejectFriendRequest = async (req, res) => {
     friendRequest.rejectionCount = (friendRequest.rejectionCount || 0) + 1;
     await friendRequest.save();
 
+    const io = req.app.get('io');
+    if (io) {
+      io.to(`user_${friendRequest.from}`).emit('friend_request_rejected', {
+        requestId: friendRequest._id,
+        from: friendRequest.from.toString(),
+        to: userId,
+      });
+    }
+
     // Return rejection count so frontend can show block option after 4 rejections
     res.json({ 
       message: 'Friend request rejected',
@@ -185,6 +194,15 @@ export const cancelFriendRequest = async (req, res) => {
     }
 
     await FriendRequest.findByIdAndDelete(requestId);
+
+    const io = req.app.get('io');
+    if (io) {
+      io.to(`user_${friendRequest.to}`).emit('friend_request_cancelled', {
+        requestId: friendRequest._id,
+        from: userId,
+        to: friendRequest.to.toString(),
+      });
+    }
 
     res.json({ message: 'Friend request cancelled' });
   } catch (error) {
@@ -273,6 +291,12 @@ export const removeFriend = async (req, res) => {
         { from: friendId, to: userId }
       ]
     });
+
+    const io = req.app.get('io');
+    if (io) {
+      io.to(`user_${friendId}`).emit('friend_removed', { userId });
+      io.to(`user_${userId}`).emit('friend_removed', { userId: friendId });
+    }
 
     res.json({ message: 'Friend removed' });
   } catch (error) {

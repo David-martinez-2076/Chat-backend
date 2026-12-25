@@ -1,4 +1,5 @@
 import User from '../models/User.js';
+import { isValidObjectId } from '../middleware/sanitize.js';
 
 // Get current authenticated user
 export const getCurrentUser = async (req, res) => {
@@ -63,7 +64,7 @@ export const getAllUsers = async (req, res) => {
       },
       blockedUsers: { $ne: req.user.id } // Exclude users who blocked me
     })
-      .select('username email profilePic isOnline lastSeen note displayName avatarDecoration')
+      .select('username profilePic isOnline lastSeen note displayName avatarDecoration')
       .sort({ username: 1 });
       
     console.log('✅ Found users:', users.length);
@@ -77,9 +78,11 @@ export const getAllUsers = async (req, res) => {
 
 export const searchUsers = async (req, res) => {
   try {
-    const { query } = req.query;
+    const rawQuery = (req.query.query ?? '').toString().trim().slice(0, 50);
+    // Escape regex metacharacters so user input can't break the query (ReDoS / regex injection)
+    const query = rawQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     
-    console.log('🔍 Searching users for:', query);
+    console.log('🔍 Searching users for:', rawQuery);
     
     // Get current user's blocked list
     const currentUser = await User.findById(req.user.id).select('blockedUsers');
@@ -97,8 +100,9 @@ export const searchUsers = async (req, res) => {
         { displayName: { $regex: query, $options: 'i' } }
       ]
     })
-    .select('username email profilePic isOnline lastSeen note displayName avatarDecoration')
-    .sort({ username: 1 });
+    .select('username profilePic isOnline lastSeen note displayName avatarDecoration')
+    .sort({ username: 1 })
+    .limit(50);
     
     res.json(users);
   } catch (error) {
@@ -145,6 +149,17 @@ export const blockUser = async (req, res) => {
     // 4. Get updated blocked users list
     const updatedUser = await User.findById(userId).select('blockedUsers');
     
+    // 5. Emit real-time socket events to both users
+    const io = req.app.get('io');
+    if (io) {
+      io.to(`user_${targetUserId}`).emit('user_blocked_by', { userId });
+      io.to(`user_${userId}`).emit('user_blocked', { targetUserId });
+      if (wasFriend) {
+        io.to(`user_${targetUserId}`).emit('friend_removed', { userId });
+        io.to(`user_${userId}`).emit('friend_removed', { userId: targetUserId });
+      }
+    }
+
     console.log(`✅ User ${userId} blocked ${targetUserId}. Was friend: ${wasFriend}`);
     
     res.json({ 
@@ -166,6 +181,13 @@ export const unblockUser = async (req, res) => {
       { $pull: { blockedUsers: targetUserId } },
       { new: true }
     ).select('blockedUsers');
+
+    const io = req.app.get('io');
+    if (io) {
+      io.to(`user_${targetUserId}`).emit('user_unblocked_by', { userId: req.user.id });
+      io.to(`user_${req.user.id}`).emit('user_unblocked', { targetUserId });
+    }
+
     res.json({ blockedUsers: user.blockedUsers });
   } catch (error) {
     console.error('❌ Error unblocking user:', error);
@@ -206,8 +228,9 @@ export const getUserById = async (req, res) => {
   try {
     const id = req.params.id || req.params.userId;
     if (!id) return res.status(400).json({ message: 'User id is required' });
+    if (!isValidObjectId(id)) return res.status(400).json({ message: 'Invalid ID format' });
 
-    const user = await User.findById(id).select('username email profilePic isOnline lastSeen note bio displayName location website bannerColor bannerColorEnd bannerImage bannerOpacity cardColor cardColorEnd cardOpacity avatarDecoration createdAt friends role profileSong');
+    const user = await User.findById(id).select('username profilePic isOnline lastSeen note bio displayName location website bannerColor bannerColorEnd bannerImage bannerOpacity cardColor cardColorEnd cardOpacity avatarDecoration createdAt friends role profileSong');
     if (!user) return res.status(404).json({ message: 'User not found' });
 
     // Return user data with friendsCount

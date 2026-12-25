@@ -1,9 +1,12 @@
 // Global error handler middleware
+import { error as logError, debug as logDebug } from '../utils/logger.js';
+
 export const errorHandler = (err, req, res, next) => {
   // Log error for debugging
   if (process.env.NODE_ENV === 'development') {
-    console.error('Error:', err);
+    logDebug('Error:', err);
   }
+  logError('Unhandled request error', { message: err.message, stack: err.stack, path: req.originalUrl, method: req.method });
 
   // Mongoose validation error
   if (err.name === 'ValidationError') {

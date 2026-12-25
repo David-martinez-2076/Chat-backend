@@ -4,13 +4,15 @@
   "type": "module",
   "scripts": {
     "start": "node server.js",
-    "dev": "nodemon server.js",
+    "dev": "set NODE_OPTIONS=--dns-result-order=ipv4first && nodemon server.js",
+    "test": "node tests/run.mjs",
     "create-demo": "node createDemoData.js"
   },
   "dependencies": {
     "@sendgrid/mail": "^8.1.6",
     "bcryptjs": "^2.4.3",
     "bull": "^4.16.5",
+    "cloudinary": "^1.41.3",
     "compression": "^1.8.1",
     "connect-redis": "^7.1.1",
     "cors": "^2.8.5",
@@ -23,6 +25,7 @@
     "mongodb": "^7.2.0",
     "mongoose": "^8.0.3",
     "multer": "^2.0.2",
+    "multer-storage-cloudinary": "^4.0.0",
     "nodemailer": "^7.0.10",
     "sharp": "^0.34.5",
     "socket.io": "^4.7.5"

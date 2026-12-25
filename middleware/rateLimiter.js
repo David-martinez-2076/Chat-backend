@@ -7,14 +7,13 @@ export const apiLimiter = rateLimit({
   message: { error: 'Too many requests from this IP, please try again later.' },
   standardHeaders: true, // Return rate limit info in the `RateLimit-*` headers
   legacyHeaders: false, // Disable the `X-RateLimit-*` headers
+  // Mounted at /api/, so req.path is relative to that mount (e.g. /health).
   skip: (req) => {
-    // Skip rate limiting for health checks and static files
-    return req.path === '/api/health' || req.path.startsWith('/uploads');
+    return req.path === '/health' || req.path === '/api/health' || req.path.startsWith('/uploads');
   },
-  keyGenerator: (req) => {
-    // Use user ID if authenticated, otherwise IP
-    return req.user?.id || req.ip;
-  }
+  // Default key generator is IP-based and handles IPv6 correctly.
+  // (The previous custom key generator checked req.user, which is never
+  // populated this early, so it always fell back to IP anyway.)
 });
 
 // Strict rate limiter for auth endpoints
@@ -44,5 +43,3 @@ export const messageLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
 });
-
-

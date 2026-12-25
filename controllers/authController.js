@@ -1,9 +1,10 @@
 import User from '../models/User.js';
+import PendingUser from '../models/PendingUser.js';
 import { generateToken } from '../utils/jwt.js';
 
 export const register = async (req, res) => {
   try {
-    console.log('📝 Register request:', req.body);
+    console.log('📝 Register request received');
 
     const { username, email, password } = req.body;
 
@@ -65,7 +66,7 @@ export const register = async (req, res) => {
 
 export const login = async (req, res) => {
   try {
-    console.log('🔐 Login request:', req.body);
+    console.log('🔐 Login request received');
     
     const { email, password } = req.body;
 
@@ -101,7 +102,6 @@ export const login = async (req, res) => {
 
     console.log('🔑 Checking password...');
     const isPasswordCorrect = await user.correctPassword(password, user.password);
-    console.log('Password correct:', isPasswordCorrect);
 
     if (!isPasswordCorrect) {
       console.log('❌ Incorrect password');
@@ -254,7 +254,7 @@ export const logout = async (req, res) => {
         isOnline: false,
         lastSeen: new Date()
       });
-      console.log('✅ User status updated:', req.user.email);
+      console.log('✅ User status updated on logout:', req.user.username);
     }
 
     res.status(200).json({

@@ -131,8 +131,8 @@ router.post('/messages', protect, uploadMessageFile.single('file'), async (req, 
       });
     }
 
-    // Create unique key for this upload to prevent duplicates
-    uploadKey = `${conversationId}-${req.file.originalname}-${req.file.size}-${Date.now()}`;
+    // Create unique key for this upload to prevent duplicates while it's in flight
+    uploadKey = `${req.user._id}-${conversationId}-${req.file.originalname}-${req.file.size}`;
     
     // Check if this upload is already in progress
     if (ongoingUploads.has(uploadKey)) {
@@ -159,15 +159,28 @@ router.post('/messages', protect, uploadMessageFile.single('file'), async (req, 
       });
     }
 
-    // Block check: prevent sending attachments if blocked
-    const conv = await Conversation.findById(conversationId).populate('participants', 'blockedUsers');
-    if (conv) {
+    // Block & friendship check: prevent sending attachments if blocked or not friends (direct chats)
+    const conv = await Conversation.findById(conversationId).populate('participants', 'blockedUsers friends');
+    if (conv && !conv.isGroup) {
       const senderId = req.user._id.toString();
+      const senderParticipant = conv.participants.find(p => p._id.toString() === senderId);
       const other = conv.participants.find(p => p._id.toString() !== senderId);
       const otherBlockedSender = other?.blockedUsers?.some(id => id.toString() === senderId);
       if (otherBlockedSender) {
         ongoingUploads.delete(uploadKey);
         return res.status(403).json({ message: "You can’t message this user" });
+      }
+      const senderBlockedOther = senderParticipant?.blockedUsers?.some(id => id.toString() === other?._id?.toString());
+      if (senderBlockedOther) {
+        ongoingUploads.delete(uploadKey);
+        return res.status(403).json({ message: 'You have blocked this user. Unblock them to send messages.' });
+      }
+      const areFriends =
+        senderParticipant?.friends?.some(id => id.toString() === other?._id?.toString()) &&
+        other?.friends?.some(id => id.toString() === senderId);
+      if (!areFriends) {
+        ongoingUploads.delete(uploadKey);
+        return res.status(403).json({ message: 'You must be friends to message this user' });
       }
     }
 
@@ -189,8 +202,9 @@ router.post('/messages', protect, uploadMessageFile.single('file'), async (req, 
       uploadKey: uploadKey
     });
 
-    // Parse duration from form data (for audio/video files)
-    const duration = req.body.duration ? parseFloat(req.body.duration) : undefined;
+    // Parse duration from form data (for audio/video files); ignore missing, NaN, Infinity or non-positive values
+    const parsedDuration = req.body.duration !== undefined ? Number.parseFloat(req.body.duration) : NaN;
+    const duration = Number.isFinite(parsedDuration) && parsedDuration > 0 ? parsedDuration : undefined;
 
     // Parse batch info from form data (for multiple image uploads)
     const batchId = req.body.batchId || undefined;
@@ -207,7 +221,7 @@ router.post('/messages', protect, uploadMessageFile.single('file'), async (req, 
     };
     
     // Add duration for audio/video files
-    if (duration && (fileType === 'audio' || fileType === 'video')) {
+    if (duration !== undefined && (fileType === 'audio' || fileType === 'video')) {
       attachmentData.duration = duration;
     }
     
@@ -290,50 +304,61 @@ router.post('/messages', protect, uploadMessageFile.single('file'), async (req, 
 
 // ===== PROFILE PICTURE UPLOAD ROUTE =====
 router.post('/profile', protect, uploadProfile.single('profilePic'), async (req, res) => {
+  const fs = await import('fs');
   try {
     console.log('📸 Profile picture upload request from user:', req.user._id);
-    
+
     if (!req.file) {
       console.log('❌ No file provided');
-      return res.status(400).json({ 
-        message: 'No image file provided' 
+      return res.status(400).json({
+        message: 'No image file provided'
       });
     }
 
-    console.log('✅ File received:', {
-      originalName: req.file.originalname,
-      fileName: req.file.filename,
-      size: req.file.size,
-      mimetype: req.file.mimetype
-    });
+    const isGif = req.file.mimetype === 'image/gif';
+    let processedFilename;
+    let processedImagePath;
 
-    // Process image with sharp (resize and optimize)
-    const processedImagePath = path.join(req.file.destination, 'processed-' + req.file.filename);
-    
-    await sharp(req.file.path)
-      .resize(400, 400) // Resize to square
-      .jpeg({ quality: 80 }) // Convert to JPEG for better compression
-      .toFile(processedImagePath);
+    if (isGif) {
+      // Preserve animation for GIFs
+      processedFilename = 'processed-' + path.parse(req.file.filename).name + '.gif';
+      processedImagePath = path.join(req.file.destination, processedFilename);
+      await sharp(req.file.path, { animated: true })
+        .resize(400, 400, { fit: 'cover' })
+        .gif()
+        .toFile(processedImagePath);
+    } else {
+      // Convert static images to optimized JPEG
+      processedFilename = 'processed-' + path.parse(req.file.filename).name + '.jpg';
+      processedImagePath = path.join(req.file.destination, processedFilename);
+      await sharp(req.file.path)
+        .resize(400, 400, { fit: 'cover' })
+        .jpeg({ quality: 80 })
+        .toFile(processedImagePath);
+    }
+
+    // Remove the original upload so only the optimized file remains on disk
+    try { fs.unlinkSync(req.file.path); } catch { /* ignore */ }
 
     // Create file URL
-    const fileUrl = `/uploads/profiles/processed-${req.file.filename}`;
+    const fileUrl = `/uploads/profiles/${processedFilename}`;
 
     // Update user profile picture in database
     const updatedUser = await User.findByIdAndUpdate(
       req.user._id,
-      { 
-        profilePic: fileUrl 
+      {
+        profilePic: fileUrl
       },
-      { 
-        new: true, 
-        runValidators: true 
+      {
+        new: true,
+        runValidators: true
       }
     ).select('-password'); // Don't return password
 
     if (!updatedUser) {
-      console.log('❌ User not found');
-      return res.status(404).json({ 
-        message: 'User not found' 
+      try { if (fs.existsSync(processedImagePath)) fs.unlinkSync(processedImagePath); } catch { /* ignore */ }
+      return res.status(404).json({
+        message: 'User not found'
       });
     }
 
@@ -347,25 +372,15 @@ router.post('/profile', protect, uploadProfile.single('profilePic'), async (req,
 
   } catch (error) {
     console.error('❌ Profile picture upload error:', error);
-    
+
     // Clean up uploaded file if error occurs
     if (req.file) {
-      const fs = await import('fs');
-      try {
-        fs.unlinkSync(req.file.path);
-        // Also try to delete processed file if it exists
-        const processedPath = path.join(req.file.destination, 'processed-' + req.file.filename);
-        if (fs.existsSync(processedPath)) {
-          fs.unlinkSync(processedPath);
-        }
-      } catch (cleanupError) {
-        console.error('Error cleaning up files:', cleanupError);
-      }
+      try { fs.unlinkSync(req.file.path); } catch { /* ignore */ }
     }
-    
-    res.status(500).json({ 
+
+    res.status(500).json({
       message: 'Error uploading profile picture',
-      error: error.message 
+      error: error.message
     });
   }
 });

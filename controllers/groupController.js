@@ -1,6 +1,7 @@
 import Conversation from '../models/Conversation.js';
 import Message from '../models/Message.js';
 import User from '../models/User.js';
+import { isValidObjectId } from '../middleware/sanitize.js';
 
 // Helper to create system messages
 const createSystemMessage = async (conversationId, content) => {
@@ -165,6 +166,9 @@ export const getGroupById = async (req, res) => {
   try {
     const userId = req.user.id;
     const { id } = req.params;
+    if (!isValidObjectId(id)) {
+      return res.status(400).json({ message: 'Invalid ID format' });
+    }
 
     const conv = await Conversation.findById(id);
     if (!conv || !conv.isGroup) return res.status(404).json({ message: 'Group not found' });
@@ -184,6 +188,9 @@ export const updateGroup = async (req, res) => {
   try {
     const userId = req.user.id;
     const { id } = req.params;
+    if (!isValidObjectId(id)) {
+      return res.status(400).json({ message: 'Invalid ID format' });
+    }
     const { name, photo } = req.body;
 
     const conv = await Conversation.findById(id);
@@ -216,6 +223,9 @@ export const addMembers = async (req, res) => {
   try {
     const userId = req.user.id;
     const { id } = req.params; // group id
+    if (!isValidObjectId(id)) {
+      return res.status(400).json({ message: 'Invalid ID format' });
+    }
     const { memberIds = [] } = req.body;
 
     const conv = await Conversation.findById(id);
@@ -256,6 +266,9 @@ export const removeMember = async (req, res) => {
   try {
     const userId = req.user.id;
     const { id, userId: targetId } = req.params;
+    if (!isValidObjectId(id)) {
+      return res.status(400).json({ message: 'Invalid ID format' });
+    }
 
     const conv = await Conversation.findById(id);
     if (!conv || !conv.isGroup) return res.status(404).json({ message: 'Group not found' });
@@ -318,6 +331,9 @@ export const leaveGroup = async (req, res) => {
   try {
     const userId = req.user.id;
     const { id } = req.params;
+    if (!isValidObjectId(id)) {
+      return res.status(400).json({ message: 'Invalid ID format' });
+    }
 
     const conv = await Conversation.findById(id);
     if (!conv || !conv.isGroup) return res.status(404).json({ message: 'Group not found' });
@@ -361,6 +377,9 @@ export const transferAdmin = async (req, res) => {
   try {
     const userId = req.user.id;
     const { id } = req.params;
+    if (!isValidObjectId(id)) {
+      return res.status(400).json({ message: 'Invalid ID format' });
+    }
     const { newAdminId } = req.body;
 
     const conv = await Conversation.findById(id);
@@ -409,6 +428,9 @@ export const addGroupAdmin = async (req, res) => {
   try {
     const userId = req.user.id;
     const { id } = req.params;
+    if (!isValidObjectId(id)) {
+      return res.status(400).json({ message: 'Invalid ID format' });
+    }
     const { targetUserId } = req.body;
 
     const conv = await Conversation.findById(id);
@@ -459,6 +481,9 @@ export const removeGroupAdmin = async (req, res) => {
   try {
     const userId = req.user.id;
     const { id, userId: targetId } = req.params;
+    if (!isValidObjectId(id)) {
+      return res.status(400).json({ message: 'Invalid ID format' });
+    }
 
     const conv = await Conversation.findById(id);
     if (!conv || !conv.isGroup) return res.status(404).json({ message: 'Group not found' });
@@ -559,6 +584,9 @@ export const deleteGroup = async (req, res) => {
   try {
     const userId = req.user.id;
     const { id } = req.params;
+    if (!isValidObjectId(id)) {
+      return res.status(400).json({ message: 'Invalid ID format' });
+    }
 
     const conv = await Conversation.findById(id);
     if (!conv || !conv.isGroup) return res.status(404).json({ message: 'Group not found' });
