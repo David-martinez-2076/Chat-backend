@@ -57,6 +57,11 @@ import Message from './models/Message.js';
 import Conversation from './models/Conversation.js';
 
 const app = express();
+
+// Trust the reverse proxy (e.g. Railway) so req.ip is the real client IP
+// for rate limiting instead of the proxy's IP.
+app.set('trust proxy', 1);
+
 const server = createServer(app);
 
 // Core Middleware
