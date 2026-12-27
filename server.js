@@ -85,7 +85,8 @@ const allowedOrigins = [...new Set([
   'https://chat-app-adham-mostafa-emara-adham-mostafa-emaras-projects.vercel.app', // Vercel (legacy)
   'https://cheery-hummingbird-f04440.netlify.app', // Netlify production frontend (legacy)
   'https://pulse-chat-lol.netlify.app', // Netlify production frontend (old)
-  'https://chat-frontend-is91.netlify.app' // Netlify production frontend (current)
+  'https://chat-frontend-is91.netlify.app', // Netlify production frontend (current)
+  'https://chat-frontend-phi-eight.vercel.app' // Vercel production frontend
 ])];
 
 // Compression middleware (gzip/brotli) - should be early in the middleware stack
