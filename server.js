@@ -84,7 +84,8 @@ const allowedOrigins = [...new Set([
   'exp://192.168.1.16:8081',           // Expo on local network
   'https://chat-app-adham-mostafa-emara-adham-mostafa-emaras-projects.vercel.app', // Vercel (legacy)
   'https://cheery-hummingbird-f04440.netlify.app', // Netlify production frontend (legacy)
-  'https://pulse-chat-lol.netlify.app' // Netlify production frontend
+  'https://pulse-chat-lol.netlify.app', // Netlify production frontend (old)
+  'https://chat-frontend-is91.netlify.app' // Netlify production frontend (current)
 ])];
 
 // Compression middleware (gzip/brotli) - should be early in the middleware stack
